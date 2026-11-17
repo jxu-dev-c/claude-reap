@@ -1,0 +1,589 @@
+#!/usr/bin/python3
+"""claude-reap: retire Claude Code sessions that have sat idle for hours.
+
+Reads the session registry Claude Code keeps at <config-dir>/sessions/<pid>.json
+(~/.claude and ~/.claude-profiles/*). A session is reaped only when every check
+passes; any doubt keeps it:
+
+  1. the registry entry matches a live claude process (pid + start time)
+  2. status is exactly "idle"
+  3. no user activity for IDLE_HOURS (status change, or tty input)
+  4. its child processes used no meaningful CPU since the previous run
+  5. it looked reapable for CONFIRM_SECS (two launchd runs)
+  6. it is not on the keep-list and hosts no other live session
+
+Interactive sessions get SIGTERM (never SIGKILL). Background sessions are
+stopped with `claude stop <jobId>` once their job reports done. Conversations
+stay on disk, so `claude --resume <id>` brings any of them back.
+
+Usage:
+  claude-reap status                  show every session and its verdict
+  claude-reap check [--dry-run|--live] evaluate and act (launchd runs this)
+  claude-reap keep <pid|name>         exempt a session until it exits
+  claude-reap unkeep <pid|name>
+  claude-reap mode [live|dry-run]     show or set what `check` does by default
+"""
+
+import argparse
+import calendar
+import fcntl
+import glob
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+STATE_DIR = os.environ.get("CLAUDE_REAP_STATE_DIR", os.path.join(HOME, ".local/state/claude-reap"))
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
+MODE_FILE = os.path.join(STATE_DIR, "mode")
+LOCK_FILE = os.path.join(STATE_DIR, "lock")
+
+DEFAULT_IDLE_HOURS = float(os.environ.get("CLAUDE_REAP_IDLE_HOURS", "3"))
+CONFIRM_SECS = float(os.environ.get("CLAUDE_REAP_CONFIRM_SECS", "300"))
+# Child CPU that counts as "working": seconds of CPU per 10 minutes of wall time.
+CPU_ACTIVE_PER_10M = float(os.environ.get("CLAUDE_REAP_CPU_SECS", "2"))
+TERM_WAIT_SECS = 20
+REAPABLE_KINDS = {"interactive", "bg"}
+IGNORED_CHILDREN = {"caffeinate"}
+# Claude Code's own background plumbing: not "work", and not descended into.
+INFRA_MARKERS = (" daemon run", "--bg-pty-host", "--bg-spare", " bg-spare", " bg-pty-host")
+
+os.environ["PATH"] = os.pathsep.join(
+    [os.path.join(HOME, ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+)
+
+
+# ---------------------------------------------------------------- helpers
+
+def log(msg):
+    print("%s %s" % (time.strftime("%Y-%m-%d %H:%M:%S"), msg), flush=True)
+
+
+def fmt_dur(secs):
+    secs = max(0, int(secs))
+    h, m = secs // 3600, (secs % 3600) // 60
+    if h >= 24:
+        return "%dd%dh" % (h // 24, h % 24)
+    return "%dh%02dm" % (h, m) if h else "%dm" % m
+
+
+def fmt_mb(kb):
+    return "%dMB" % (kb // 1024)
+
+
+def short_path(p):
+    return "~" + p[len(HOME):] if p and p.startswith(HOME) else (p or "")
+
+
+def parse_cputime(s):
+    """ps TIME column: [[dd-]hh:]mm:ss.ss -> seconds."""
+    days = 0
+    if "-" in s:
+        d, s = s.split("-", 1)
+        days = int(d)
+    total = 0.0
+    for part in s.split(":"):
+        total = total * 60 + float(part)
+    return days * 86400 + total
+
+
+def norm_ws(s):
+    return " ".join((s or "").split())
+
+
+def lstart_epoch(lstart_utc):
+    try:
+        return calendar.timegm(time.strptime(lstart_utc, "%a %b %d %H:%M:%S %Y"))
+    except ValueError:
+        return None
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+# ---------------------------------------------------------------- state
+
+def load_state():
+    try:
+        with open(STATE_FILE) as f:
+            st = json.load(f)
+    except (OSError, ValueError):
+        st = {}
+    for k in ("cpu", "active", "eligible", "keep", "dry_logged"):
+        st.setdefault(k, {})
+    return st
+
+
+def save_state(st):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = STATE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f, indent=1, sort_keys=True)
+    os.replace(tmp, STATE_FILE)
+
+
+def get_mode():
+    try:
+        with open(MODE_FILE) as f:
+            m = f.read().strip()
+        return m if m in ("live", "dry-run") else "dry-run"
+    except OSError:
+        return "dry-run"
+
+
+# ---------------------------------------------------------------- discovery
+
+def proc_table():
+    """pid -> {ppid, cpu, rss_kb, tty, lstart (UTC), command}."""
+    env = dict(os.environ, LC_ALL="C", TZ="UTC")
+    out = subprocess.run(
+        ["ps", "-axo", "pid=,ppid=,time=,rss=,tty=,lstart=,command="],
+        capture_output=True, text=True, env=env, check=False,
+    ).stdout
+    procs = {}
+    for line in out.splitlines():
+        parts = line.split(None, 10)
+        if len(parts) < 11:
+            continue
+        try:
+            pid, ppid, rss = int(parts[0]), int(parts[1]), int(parts[3])
+            cpu = parse_cputime(parts[2])
+        except ValueError:
+            continue
+        procs[pid] = {
+            "pid": pid, "ppid": ppid, "cpu": cpu, "rss_kb": rss, "tty": parts[4],
+            "lstart": " ".join(parts[5:10]), "command": parts[10],
+        }
+    return procs
+
+
+def config_dirs():
+    cands = [os.path.join(HOME, ".claude")] + sorted(glob.glob(os.path.join(HOME, ".claude-profiles", "*")))
+    for extra in (os.environ.get("CLAUDE_CONFIG_DIR"), os.environ.get("CLAUDE_REAP_CONFIG_DIRS")):
+        if extra:
+            cands.extend(extra.split(os.pathsep))
+    seen, dirs = set(), []
+    for d in cands:
+        rp = os.path.realpath(d)
+        if rp not in seen and os.path.isdir(os.path.join(rp, "sessions")):
+            seen.add(rp)
+            dirs.append(rp)
+    return dirs
+
+
+def read_registry():
+    regs = {}
+    for d in config_dirs():
+        for path in glob.glob(os.path.join(d, "sessions", "*.json")):
+            try:
+                with open(path) as f:
+                    r = json.load(f)
+            except (OSError, ValueError):
+                continue
+            if not isinstance(r, dict) or not isinstance(r.get("pid"), int):
+                continue
+            r["_config_dir"], r["_file"] = d, path
+            regs[r["pid"]] = r
+    return regs
+
+
+def is_infra(cmd):
+    return any(m in cmd for m in INFRA_MARKERS)
+
+
+def exe_name(cmd):
+    return os.path.basename(cmd.split()[0]) if cmd.split() else ""
+
+
+def identity_ok(reg, proc):
+    if proc is None or "claude" not in proc["command"].lower():
+        return False
+    if reg.get("procStart"):
+        return norm_ws(reg["procStart"]) == norm_ws(proc["lstart"])
+    started = reg.get("startedAt")
+    epoch = lstart_epoch(proc["lstart"])
+    return bool(started and epoch and abs(epoch - started / 1000.0) < 120)
+
+
+def self_pids(procs):
+    """The pid chain above this process (so a session never reaps itself)."""
+    chain, pid = set(), os.getpid()
+    while pid and pid in procs and pid not in chain:
+        chain.add(pid)
+        pid = procs[pid]["ppid"]
+    return chain
+
+
+def tty_atime(tty):
+    if not tty or tty.startswith("?"):
+        return None
+    try:
+        return os.stat("/dev/" + tty).st_atime
+    except OSError:
+        return None
+
+
+def job_info(config_dir, job_id):
+    try:
+        with open(os.path.join(config_dir, "jobs", job_id, "state.json")) as f:
+            js = json.load(f)
+    except (OSError, ValueError):
+        return None, None
+    fl = js.get("inFlight") or {}
+    return js.get("state"), int(fl.get("tasks") or 0) + int(fl.get("queued") or 0)
+
+
+def gather(state, now):
+    procs = proc_table()
+    kids = {}
+    for p in procs.values():
+        kids.setdefault(p["ppid"], []).append(p["pid"])
+    regs = read_registry()
+    mine = self_pids(procs)
+    sessions = []
+    for pid, reg in regs.items():
+        proc = procs.get(pid)
+        s = {
+            "pid": pid, "reg": reg, "proc": proc,
+            "key": "%s:%s" % (pid, reg.get("startedAt")),
+            "name": reg.get("name") or reg.get("sessionId", "")[:8],
+            "kind": reg.get("kind"), "status": reg.get("status"),
+            "cwd": reg.get("cwd"), "session_id": reg.get("sessionId"),
+            "job_id": reg.get("jobId"), "config_dir": reg["_config_dir"],
+            "alive": proc is not None, "identity_ok": identity_ok(reg, proc),
+            "is_self": pid in mine, "nested": [], "rss_kb": 0,
+            "child_cpu": {}, "child_active": None, "job_state": None, "job_inflight": None,
+        }
+        if s["identity_ok"]:
+            # Full subtree: find other registered sessions living underneath.
+            stack = list(kids.get(pid, []))
+            work = []
+            s["rss_kb"] = proc["rss_kb"]
+            seen = set()
+            while stack:
+                c = stack.pop()
+                if c in seen or c not in procs:
+                    continue
+                seen.add(c)
+                if c in regs:
+                    s["nested"].append(c)
+                cp = procs[c]
+                if c in regs or is_infra(cp["command"]):
+                    continue  # count neither its CPU nor its memory here
+                stack.extend(kids.get(c, []))
+                if exe_name(cp["command"]) in IGNORED_CHILDREN:
+                    continue
+                work.append(cp)
+                s["rss_kb"] += cp["rss_kb"]
+            s["child_cpu"] = {str(cp["pid"]): cp["cpu"] for cp in work}
+            names = {str(cp["pid"]): exe_name(cp["command"]) for cp in work}
+            prev = state["cpu"].get(s["key"])
+            if prev:
+                elapsed = max(1.0, now - prev["at"])
+                limit = CPU_ACTIVE_PER_10M * elapsed / 600.0
+                deltas = [
+                    (cpu - prev["procs"].get(cpid, 0.0), cpid)
+                    for cpid, cpu in s["child_cpu"].items()
+                ]
+                total = sum(max(0.0, d) for d, _ in deltas)
+                if total >= max(limit, 1.0):
+                    top = max(deltas)
+                    s["child_active"] = "%s (+%.1fs cpu)" % (names.get(top[1], "?"), total)
+            if s["kind"] == "bg" and s["job_id"]:
+                s["job_state"], s["job_inflight"] = job_info(s["config_dir"], s["job_id"])
+            stamps = [
+                (reg.get("statusUpdatedAt") or 0) / 1000.0,
+                (reg.get("updatedAt") or 0) / 1000.0,
+                (reg.get("startedAt") or 0) / 1000.0,
+                tty_atime(proc["tty"]) or 0,
+                state["active"].get(s["key"], 0),
+            ]
+            if s["child_active"]:
+                stamps.append(now)
+            s["last_active"] = max(stamps)
+            s["idle_secs"] = now - s["last_active"]
+        sessions.append(s)
+    return sessions
+
+
+# ---------------------------------------------------------------- decision
+
+def evaluate(s, now, idle_limit, kept, first_eligible):
+    """-> (verdict, reason); verdict is stale | keep | pending | reap."""
+    if not s["alive"]:
+        return "stale", "process gone (stale registry entry)"
+    if not s["identity_ok"]:
+        return "stale", "pid reused by another process"
+    if s["is_self"]:
+        return "keep", "runs claude-reap"
+    if s["kind"] not in REAPABLE_KINDS:
+        return "keep", "kind %r not managed" % s["kind"]
+    if s["status"] != "idle":
+        return "keep", "status %s" % s["status"]
+    if kept:
+        return "keep", "on keep-list"
+    if s["child_active"]:
+        return "keep", "child busy: %s" % s["child_active"]
+    if s["idle_secs"] < idle_limit:
+        return "keep", "active %s ago" % fmt_dur(s["idle_secs"])
+    if s["kind"] == "bg":
+        if s["job_state"] != "done" or s["job_inflight"]:
+            return "keep", "bg job %s, %s in flight" % (s["job_state"], s["job_inflight"])
+    if first_eligible is None or now - first_eligible < CONFIRM_SECS:
+        return "pending", "idle %s, confirming next run" % fmt_dur(s["idle_secs"])
+    return "reap", "idle %s" % fmt_dur(s["idle_secs"])
+
+
+def decide_all(sessions, state, now, idle_limit):
+    for s in sessions:
+        s["verdict"], s["reason"] = evaluate(
+            s, now, idle_limit, s["key"] in state["keep"], state["eligible"].get(s["key"])
+        )
+    by_pid = {s["pid"]: s for s in sessions}
+    for s in sessions:
+        if s["verdict"] in ("reap", "pending") and s["nested"]:
+            blockers = [by_pid[p] for p in s["nested"] if p in by_pid and by_pid[p]["verdict"] not in ("reap", "stale")]
+            if blockers:
+                s["verdict"] = "keep"
+                s["reason"] = "hosts live session: " + ", ".join(b["name"] for b in blockers)
+
+
+# ---------------------------------------------------------------- actions
+
+def notify(msg):
+    subprocess.run(
+        ["osascript", "-e", "on run argv", "-e",
+         'display notification (item 1 of argv) with title "claude-reap"', "-e", "end run", msg],
+        capture_output=True, check=False,
+    )
+
+
+def resume_hint(s):
+    claude = "claude"
+    if os.path.realpath(s["config_dir"]) != os.path.realpath(os.path.join(HOME, ".claude")):
+        claude = "CLAUDE_CONFIG_DIR=%s claude" % short_path(s["config_dir"])
+    if s["kind"] == "bg" and s["job_id"]:
+        return "%s attach %s" % (claude, s["job_id"])
+    return "cd %s && %s --resume %s" % (short_path(s["cwd"]), claude, s["session_id"])
+
+
+def still_reapable(s):
+    """Re-read the registry and process right before acting."""
+    try:
+        with open(s["reg"]["_file"]) as f:
+            reg = json.load(f)
+    except (OSError, ValueError):
+        return False, "registry entry vanished"
+    if reg.get("status") != "idle":
+        return False, "status changed to %s" % reg.get("status")
+    if reg.get("statusUpdatedAt") != s["reg"].get("statusUpdatedAt"):
+        return False, "status updated since evaluation"
+    procs = proc_table()
+    if not identity_ok(reg, procs.get(s["pid"])):
+        return False, "process identity changed"
+    if s["tty_atime"] is not None:
+        at = tty_atime(procs[s["pid"]]["tty"])
+        if at and at > s["tty_atime"]:
+            return False, "terminal input just now"
+    live_nested = [p for p in s["nested"] if pid_alive(p)]
+    if live_nested:
+        return False, "hosted sessions still running: %s" % live_nested
+    return True, ""
+
+
+def wait_exit(pid, secs):
+    deadline = time.time() + secs
+    while time.time() < deadline:
+        if not pid_alive(pid):
+            return True
+        time.sleep(0.5)
+    return not pid_alive(pid)
+
+
+def reap(s):
+    ok, why = still_reapable(s)
+    if not ok:
+        log("skip %s (pid %s): %s" % (s["name"], s["pid"], why))
+        return False
+    if s["kind"] == "bg":
+        env = dict(os.environ, CLAUDE_CONFIG_DIR=s["config_dir"])
+        r = subprocess.run(["claude", "stop", s["job_id"]], capture_output=True, text=True,
+                           env=env, timeout=90, check=False)
+        if r.returncode != 0:
+            log("FAILED claude stop %s: %s" % (s["job_id"], (r.stderr or r.stdout).strip()[:300]))
+            return False
+    else:
+        try:
+            os.kill(s["pid"], signal.SIGTERM)
+        except ProcessLookupError:
+            return True
+    if wait_exit(s["pid"], TERM_WAIT_SECS):
+        return True
+    log("pid %s (%s) did not exit within %ss; leaving it alone" % (s["pid"], s["name"], TERM_WAIT_SECS))
+    return False
+
+
+# ---------------------------------------------------------------- commands
+
+def describe(s):
+    return "%s pid=%s %s cwd=%s idle=%s mem=%s" % (
+        s["name"], s["pid"], s["kind"], short_path(s["cwd"]),
+        fmt_dur(s.get("idle_secs", 0)), fmt_mb(s["rss_kb"]),
+    )
+
+
+def run_eval(state, idle_limit, only):
+    now = time.time()
+    sessions = gather(state, now)
+    for s in sessions:
+        s["tty_atime"] = tty_atime(s["proc"]["tty"]) if s["identity_ok"] else None
+    if only:
+        sessions = [s for s in sessions if s["pid"] in only]
+    decide_all(sessions, state, now, idle_limit)
+    return now, sessions
+
+
+def cmd_status(args):
+    state = load_state()
+    _, sessions = run_eval(state, args.idle_hours * 3600, args.only)
+    print("mode: %s   idle threshold: %sh   state: %s" % (get_mode(), args.idle_hours, short_path(STATE_DIR)))
+    rows = [("PID", "NAME", "KIND", "STATUS", "IDLE", "MEM", "CWD", "VERDICT")]
+    for s in sorted(sessions, key=lambda x: -x.get("idle_secs", 0)):
+        if s["verdict"] == "stale":
+            continue
+        rows.append((
+            str(s["pid"]), (s["name"] or "")[:28], s["kind"] or "?", s["status"] or "?",
+            fmt_dur(s["idle_secs"]), fmt_mb(s["rss_kb"]), short_path(s["cwd"])[:34],
+            ("WOULD REAP" if s["verdict"] == "reap" else s["verdict"]) + ": " + s["reason"],
+        ))
+    widths = [max(len(r[i]) for r in rows) for i in range(len(rows[0]) - 1)]
+    for r in rows:
+        print("  ".join(c.ljust(w) for c, w in zip(r, widths)) + "  " + r[-1])
+    stale = [s for s in sessions if s["verdict"] == "stale"]
+    if stale:
+        print("(%d stale registry entries ignored)" % len(stale))
+    total = sum(s["rss_kb"] for s in sessions if s["verdict"] in ("reap", "pending"))
+    if total:
+        print("reclaimable: ~%s" % fmt_mb(total))
+
+
+def cmd_check(args):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    lock = open(LOCK_FILE, "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return
+    live = args.live or (not args.dry_run and get_mode() == "live")
+    state = load_state()
+    now, sessions = run_eval(state, args.idle_hours * 3600, args.only)
+
+    # Persist samples and eligibility for the next run.
+    current = {s["key"] for s in sessions if s["identity_ok"]}
+    for s in sessions:
+        if not s["identity_ok"]:
+            continue
+        state["cpu"][s["key"]] = {"at": now, "procs": s["child_cpu"]}
+        if s["child_active"]:
+            state["active"][s["key"]] = now
+        if s["verdict"] in ("reap", "pending"):
+            state["eligible"].setdefault(s["key"], now)
+        else:
+            state["eligible"].pop(s["key"], None)
+    if not args.only:
+        for k in ("cpu", "active", "eligible", "keep", "dry_logged"):
+            state[k] = {key: v for key, v in state[k].items() if key in current}
+
+    # Hosted (nested) sessions go first so their hosts can follow.
+    targets = sorted((s for s in sessions if s["verdict"] == "reap"), key=lambda s: len(s["nested"]))
+    freed, done = 0, []
+    for s in targets:
+        if not live:
+            if s["key"] not in state["dry_logged"]:
+                log("[dry-run] would reap %s" % describe(s))
+                state["dry_logged"][s["key"]] = now
+            continue
+        if reap(s):
+            freed += s["rss_kb"]
+            done.append(s["name"])
+            state["eligible"].pop(s["key"], None)
+            log("reaped %s | resume: %s" % (describe(s), resume_hint(s)))
+    save_state(state)
+    if done:
+        notify("Closed %d idle Claude session%s (%s freed): %s" % (
+            len(done), "" if len(done) == 1 else "s", fmt_mb(freed), ", ".join(done)))
+
+
+def match_sessions(sessions, needle):
+    if needle.isdigit():
+        return [s for s in sessions if s["pid"] == int(needle)]
+    return [s for s in sessions if needle.lower() in (s["name"] or "").lower()]
+
+
+def cmd_keep(args, add):
+    state = load_state()
+    sessions = [s for s in gather(state, time.time()) if s["identity_ok"]]
+    hits = match_sessions(sessions, args.target)
+    if not hits:
+        sys.exit("no live session matches %r" % args.target)
+    for s in hits:
+        if add:
+            state["keep"][s["key"]] = s["name"]
+        else:
+            state["keep"].pop(s["key"], None)
+        print("%s %s (pid %s)" % ("keeping" if add else "unkept", s["name"], s["pid"]))
+    save_state(state)
+
+
+def cmd_mode(args):
+    if args.value:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(MODE_FILE, "w") as f:
+            f.write(args.value + "\n")
+    print(get_mode())
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="claude-reap", description="Retire idle Claude Code sessions.")
+    sub = p.add_subparsers(dest="cmd")
+
+    def common(sp):
+        sp.add_argument("--idle-hours", type=float, default=DEFAULT_IDLE_HOURS)
+        sp.add_argument("--only", type=int, action="append", default=[],
+                        help="limit to this pid (repeatable; for testing)")
+
+    common(sub.add_parser("status"))
+    c = sub.add_parser("check")
+    common(c)
+    g = c.add_mutually_exclusive_group()
+    g.add_argument("--dry-run", action="store_true")
+    g.add_argument("--live", action="store_true")
+    for name in ("keep", "unkeep"):
+        sub.add_parser(name).add_argument("target", help="pid or part of the session name")
+    sub.add_parser("mode").add_argument("value", nargs="?", choices=["live", "dry-run"])
+
+    args = p.parse_args(argv)
+    if args.cmd in (None, "status"):
+        if args.cmd is None:
+            args = p.parse_args(["status"])
+        cmd_status(args)
+    elif args.cmd == "check":
+        cmd_check(args)
+    elif args.cmd in ("keep", "unkeep"):
+        cmd_keep(args, args.cmd == "keep")
+    elif args.cmd == "mode":
+        cmd_mode(args)
+
+
+if __name__ == "__main__":
+    main()
