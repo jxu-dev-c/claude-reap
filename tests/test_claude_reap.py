@@ -1,5 +1,6 @@
 import importlib.machinery
 import importlib.util
+import json
 import os
 import tempfile
 import unittest
@@ -17,7 +18,7 @@ NOW = 1_800_000_000.0
 
 def session(**kw):
     s = {
-        "pid": 100, "key": "100:1", "name": "s", "kind": "interactive", "status": "idle",
+        "agent": "claude", "pid": 100, "key": "100:1", "name": "s", "kind": "interactive", "status": "idle",
         "alive": True, "identity_ok": True, "is_self": False, "child_active": None,
         "idle_secs": 5 * HOUR, "job_state": None, "job_inflight": None, "nested": [],
         "cwd": "/x", "session_id": "abc", "job_id": None,
@@ -105,6 +106,94 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(cr.resume_hint(s), "cd ~/w && CLAUDE_CONFIG_DIR=~/.claude-profiles/p claude --resume abc")
         bg = session(kind="bg", job_id="j1")
         self.assertEqual(cr.resume_hint(bg), "claude attach j1")
+
+    def test_resume_hints_for_codex_and_agy(self):
+        w = os.path.expanduser("~/w")
+        cx = session(agent="codex", cwd=w, session_id="t1", config_dir=os.path.expanduser("~/.codex"))
+        self.assertEqual(cr.resume_hint(cx), "cd ~/w && codex resume t1")
+        self.assertIn("codex resume  (pick", cr.resume_hint(dict(cx, session_id=None)))
+        ag = session(agent="agy", cwd=w, session_id="c1")
+        self.assertEqual(cr.resume_hint(ag), "cd ~/w && agy --conversation c1")
+
+    def test_rollout_created(self):
+        tid, created = cr.rollout_created("rollout-2026-11-19T19-44-31-01a1f632-8fd0-76c2-a430-1b6d9c4911f1.jsonl.zst")
+        self.assertEqual(tid, "01a1f632-8fd0-76c2-a430-1b6d9c4911f1")
+        self.assertIsNotNone(created)
+
+
+class CodexTests(unittest.TestCase):
+    def test_tui_detection(self):
+        tui = lambda c: (cr.parse_codex_args(c) or {}).get("tui")
+        self.assertTrue(tui("/x/bin/codex"))
+        self.assertTrue(tui("codex resume --last"))
+        self.assertTrue(tui("codex -m gpt-5 fix the bug"))
+        self.assertTrue(tui("codex --dangerously-bypass-approvals-and-sandbox"))
+        self.assertFalse(tui("codex exec do it"))
+        self.assertFalse(tui("/x/codex app-server --listen unix://"))
+        self.assertFalse(tui("codex -c a=b mcp-server"))
+        self.assertIsNone(cr.parse_codex_args("node /x/bin/codex"))
+        self.assertIsNone(cr.parse_codex_args("/x/codex-code-mode-host --listen"))
+        self.assertEqual(cr.parse_codex_args("codex -C sub/dir")["cd"], "sub/dir")
+        self.assertEqual(cr.parse_codex_args("codex --cd=/abs")["cd"], "/abs")
+
+    def rollout(self, rid, cwd="/w", created=1000, mtime=2000):
+        return {"id": rid, "cwd": cwd, "created": created, "mtime": mtime}
+
+    def test_rollout_created_after_start_is_owned(self):
+        a = {"key": "a", "cwd": "/w", "start": 990}
+        b = {"key": "b", "cwd": "/w", "start": 500}
+        out = cr.attribute_rollouts([a, b], [self.rollout("r")])
+        self.assertEqual([(r["id"], strong) for r, strong in out["a"]], [("r", True)])
+        self.assertEqual(out["b"], [])
+
+    def test_later_thread_counts_for_every_candidate(self):
+        a = {"key": "a", "cwd": "/w", "start": 100}
+        b = {"key": "b", "cwd": "/w", "start": 200}
+        out = cr.attribute_rollouts([a, b], [self.rollout("r", created=9000, mtime=9500)])
+        self.assertEqual([strong for _, strong in out["a"]], [False])
+        self.assertEqual([strong for _, strong in out["b"]], [False])
+
+    def test_other_cwd_and_older_writes_are_ignored(self):
+        a = {"key": "a", "cwd": "/w", "start": 5000}
+        out = cr.attribute_rollouts([a], [self.rollout("r1", cwd="/other", created=5001, mtime=6000),
+                                          self.rollout("r2", created=10, mtime=100)])
+        self.assertEqual(out["a"], [])
+
+    def test_turns_open(self):
+        def ev(t, **p):
+            p["type"] = t
+            return json.dumps({"type": "event_msg", "payload": p}).encode()
+        started_new = ev("task_started", turn_attribution={"turn_id": "t1"})
+        self.assertTrue(cr.turns_open([started_new]))
+        self.assertFalse(cr.turns_open([started_new, ev("task_complete", turn_id="t1")]))
+        self.assertFalse(cr.turns_open([ev("task_started", turn_id="t2"), ev("turn_aborted", turn_id="t2")]))
+        self.assertTrue(cr.turns_open([ev("task_started", turn_id="t1"), ev("task_complete", turn_id="t1"),
+                                       ev("task_started", turn_id="t3")]))
+        self.assertFalse(cr.turns_open([b'{"type":"session_meta"}']))
+        self.assertIsNone(cr.turns_open([b'{"type":"response_item"}'], whole_file=False))
+
+    def test_busy_codex_is_kept(self):
+        self.assertEqual(verdict(session(agent="codex", status="busy"))[0], "keep")
+        self.assertEqual(verdict(session(agent="codex", kind="codex-exec"))[0], "keep")
+
+
+class AgyTests(unittest.TestCase):
+    def test_tui_detection(self):
+        tui = lambda c: (cr.parse_agy_args(c) or {}).get("tui")
+        self.assertTrue(tui("agy --dangerously-skip-permissions"))
+        self.assertTrue(tui("/Users/x/.local/bin/agy --model m"))
+        self.assertTrue(tui("agy -i 'start here'"))
+        self.assertFalse(tui("agy -p hello"))
+        self.assertFalse(tui("agy acp"))
+        self.assertFalse(tui("agy remote-control start"))
+        self.assertIsNone(cr.parse_agy_args("agyx"))
+        self.assertEqual(cr.parse_agy_args("agy --conversation abc")["conversation"], "abc")
+
+    def test_conversation_from_presence_lock(self):
+        cid = "866ef2ec-3f69-4309-b8d4-15740eaa787b"
+        files = {7: [("cwd", "/w"), ("101u", "/h/.gemini/antigravity-cli/presence/%s.lock" % cid)]}
+        self.assertEqual(cr.agy_conversation(files, 7), ("/h/.gemini/antigravity-cli", cid))
+        self.assertEqual(cr.agy_conversation({7: [("cwd", "/w")]}, 7), (None, None))
 
 
 if __name__ == "__main__":

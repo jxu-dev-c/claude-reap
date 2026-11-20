@@ -1,5 +1,5 @@
 #!/bin/bash
-# Install or remove the claude-reap LaunchAgent.
+# Install or remove the claude-reap LaunchAgent (reaps idle claude, codex and agy sessions).
 #
 #   ./install.sh             copy bin/claude-reap to ~/.local/bin and (re)load the agent
 #   ./install.sh --uninstall unload the agent and remove the installed copy

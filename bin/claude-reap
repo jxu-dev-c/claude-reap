@@ -1,20 +1,28 @@
 #!/usr/bin/python3
-"""claude-reap: retire Claude Code sessions that have sat idle for hours.
+"""claude-reap: retire coding-agent sessions that have sat idle for hours.
 
-Reads the session registry Claude Code keeps at <config-dir>/sessions/<pid>.json
-(~/.claude and ~/.claude-profiles/*). A session is reaped only when every check
-passes; any doubt keeps it:
+Handles three CLIs:
 
-  1. the registry entry matches a live claude process (pid + start time)
-  2. status is exactly "idle"
-  3. no user activity for IDLE_HOURS (status change, or tty input)
+  claude  registry at <config-dir>/sessions/<pid>.json (~/.claude, ~/.claude-profiles/*)
+  codex   interactive `codex` TUI processes, matched to their rollout files in
+          ~/.codex/sessions by working directory and start time
+  agy     interactive Antigravity CLI processes, matched to their conversation
+          through the presence/<conversation>.lock file they hold open
+
+A session is reaped only when every check passes; any doubt keeps it:
+
+  1. it is a live interactive process whose start time matches what we recorded
+  2. it is not mid-turn (claude: status "idle"; codex: no open turn in its rollout)
+  3. no activity for IDLE_HOURS (terminal input, conversation writes, status change)
   4. its child processes used no meaningful CPU since the previous run
   5. it looked reapable for CONFIRM_SECS (two launchd runs)
   6. it is not on the keep-list and hosts no other live session
 
-Interactive sessions get SIGTERM (never SIGKILL). Background sessions are
-stopped with `claude stop <jobId>` once their job reports done. Conversations
-stay on disk, so `claude --resume <id>` brings any of them back.
+Interactive sessions get SIGTERM (never SIGKILL). codex dies on SIGTERM without
+resetting the terminal, so claude-reap restores the terminal modes it set and
+prints a resume line in that terminal. Background Claude sessions are stopped with
+`claude stop <jobId>` once their job reports done. Conversations stay on disk, so
+every session can be resumed.
 
 Usage:
   claude-reap status                  show every session and its verdict
@@ -30,7 +38,9 @@ import fcntl
 import glob
 import json
 import os
+import re
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
@@ -45,11 +55,50 @@ DEFAULT_IDLE_HOURS = float(os.environ.get("CLAUDE_REAP_IDLE_HOURS", "3"))
 CONFIRM_SECS = float(os.environ.get("CLAUDE_REAP_CONFIRM_SECS", "300"))
 # Child CPU that counts as "working": seconds of CPU per 10 minutes of wall time.
 CPU_ACTIVE_PER_10M = float(os.environ.get("CLAUDE_REAP_CPU_SECS", "2"))
+ALL_AGENTS = ("claude", "codex", "agy")
+AGENTS = [a for a in os.environ.get("CLAUDE_REAP_AGENTS", ",".join(ALL_AGENTS)).split(",") if a in ALL_AGENTS]
 TERM_WAIT_SECS = 20
 REAPABLE_KINDS = {"interactive", "bg"}
 IGNORED_CHILDREN = {"caffeinate"}
 # Claude Code's own background plumbing: not "work", and not descended into.
 INFRA_MARKERS = (" daemon run", "--bg-pty-host", "--bg-spare", " bg-spare", " bg-pty-host")
+SHELLS = {"zsh", "bash", "fish", "sh", "dash", "ksh", "tcsh"}
+
+# codex: subcommands that are not the interactive TUI, and flags that take a value.
+CODEX_TUI_SUBCOMMANDS = {"resume", "fork"}
+CODEX_SUBCOMMANDS = {
+    "agents", "exec", "e", "review", "login", "logout", "mcp", "mcp-server", "plugin", "app-server",
+    "remote-control", "app", "completion", "update", "doctor", "sandbox", "debug", "apply", "a",
+    "resume", "queue", "archive", "delete", "migrate-rollouts", "migrate-nfs-db", "unarchive", "fork",
+    "cloud", "exec-server", "features", "help", "proto", "responses-api-proxy", "stdio-to-uds",
+}
+CODEX_TUI_ORIGINATORS = {"codex-tui", "codex_cli_rs"}
+CODEX_VALUE_FLAGS = {
+    "-c", "--config", "--enable", "--disable", "--remote", "--remote-auth-token-env", "-i", "--image",
+    "-m", "--model", "--local-provider", "-p", "--profile", "-s", "--sandbox", "-C", "--cd",
+    "--add-dir", "-a", "--ask-for-approval",
+}
+# Modes the codex TUI turns on and does not undo when it is killed: synchronized
+# output, mouse reporting, focus events, kitty keyboard flags (one stack per
+# screen), modifyOtherKeys, the alternate screen and a hidden cursor.
+TTY_RESTORE = (
+    b"\x1b[?2026l\x1b[0m\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1015l\x1b[?1004l"
+    b"\x1b[<99u\x1b[>4m\x1b[?1049l\x1b[<99u\x1b[?25h"
+)
+ROLLOUT_TAIL_BYTES = 4 * 1024 * 1024
+
+# agy: subcommands and flags that mean "not the interactive TUI".
+AGY_SUBCOMMANDS = {
+    "acp", "agent", "agents", "changelog", "help", "install", "mcp", "mic-serve", "models",
+    "plugin", "plugins", "remote-control", "update",
+}
+AGY_PRINT_FLAGS = {"-p", "--print", "--prompt"}
+AGY_VALUE_FLAGS = {
+    "--add-dir", "--agent", "--conversation", "--effort", "--input-format", "--json-schema",
+    "--log-file", "--mode", "--model", "--output-format", "--print-timeout", "--project",
+    "--settings", "-i", "--prompt-interactive",
+}
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 os.environ["PATH"] = os.pathsep.join(
     [os.path.join(HOME, ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
@@ -96,7 +145,7 @@ def norm_ws(s):
 
 def lstart_epoch(lstart_utc):
     try:
-        return calendar.timegm(time.strptime(lstart_utc, "%a %b %d %H:%M:%S %Y"))
+        return calendar.timegm(time.strptime(norm_ws(lstart_utc), "%a %b %d %H:%M:%S %Y"))
     except ValueError:
         return None
 
@@ -109,6 +158,17 @@ def pid_alive(pid):
         return False
     except PermissionError:
         return True
+
+
+def mtime(path):
+    try:
+        return os.stat(path).st_mtime
+    except OSError:
+        return 0.0
+
+
+def realpath(p):
+    return os.path.realpath(p) if p else p
 
 
 # ---------------------------------------------------------------- state
@@ -141,19 +201,19 @@ def get_mode():
         return "dry-run"
 
 
-# ---------------------------------------------------------------- discovery
+# ---------------------------------------------------------------- processes
 
 def proc_table():
-    """pid -> {ppid, cpu, rss_kb, tty, lstart (UTC), command}."""
+    """pid -> {ppid, cpu, rss_kb, tty, stat, lstart (UTC), command}."""
     env = dict(os.environ, LC_ALL="C", TZ="UTC")
     out = subprocess.run(
-        ["ps", "-axo", "pid=,ppid=,time=,rss=,tty=,lstart=,command="],
+        ["ps", "-axo", "pid=,ppid=,time=,rss=,tty=,stat=,lstart=,command="],
         capture_output=True, text=True, env=env, check=False,
     ).stdout
     procs = {}
     for line in out.splitlines():
-        parts = line.split(None, 10)
-        if len(parts) < 11:
+        parts = line.split(None, 11)
+        if len(parts) < 12:
             continue
         try:
             pid, ppid, rss = int(parts[0]), int(parts[1]), int(parts[3])
@@ -161,13 +221,87 @@ def proc_table():
         except ValueError:
             continue
         procs[pid] = {
-            "pid": pid, "ppid": ppid, "cpu": cpu, "rss_kb": rss, "tty": parts[4],
-            "lstart": " ".join(parts[5:10]), "command": parts[10],
+            "pid": pid, "ppid": ppid, "cpu": cpu, "rss_kb": rss, "tty": parts[4], "stat": parts[5],
+            "lstart": " ".join(parts[6:11]), "command": parts[11],
         }
     return procs
 
 
-def config_dirs():
+def lsof_files(pids):
+    """pid -> [(fd, name)] for the given pids (one lsof call)."""
+    if not pids:
+        return {}
+    out = subprocess.run(
+        ["lsof", "-n", "-P", "-w", "-F", "pfn", "-p", ",".join(str(p) for p in sorted(pids))],
+        capture_output=True, text=True, check=False,
+    ).stdout
+    files, pid, fd = {}, None, None
+    for line in out.splitlines():
+        tag, val = line[:1], line[1:]
+        if tag == "p":
+            pid, fd = int(val), None
+            files.setdefault(pid, [])
+        elif tag == "f":
+            fd = val
+        elif tag == "n" and pid is not None:
+            files[pid].append((fd, val))
+    return files
+
+
+def proc_cwd(files, pid):
+    for fd, name in files.get(pid, []):
+        if fd == "cwd":
+            return name
+    return None
+
+
+def is_infra(cmd):
+    return any(m in cmd for m in INFRA_MARKERS)
+
+
+def exe_name(cmd):
+    return os.path.basename(cmd.split()[0]) if cmd.split() else ""
+
+
+def self_pids(procs):
+    """The pid chain above this process (so a session never reaps itself)."""
+    chain, pid = set(), os.getpid()
+    while pid and pid in procs and pid not in chain:
+        chain.add(pid)
+        pid = procs[pid]["ppid"]
+    return chain
+
+
+def has_tty(proc):
+    return bool(proc["tty"]) and not proc["tty"].startswith("?")
+
+
+def tty_times(tty):
+    """(atime, mtime) of the terminal device: last input read / last output written."""
+    if not tty or tty.startswith("?"):
+        return None, None
+    try:
+        st = os.stat("/dev/" + tty)
+        return st.st_atime, st.st_mtime
+    except OSError:
+        return None, None
+
+
+def shell_ancestor(procs, pid):
+    """Nearest ancestor that is an interactive shell (it gets SIGWINCH to redraw its prompt)."""
+    seen = set()
+    pid = procs.get(pid, {}).get("ppid")
+    while pid and pid in procs and pid not in seen and pid > 1:
+        seen.add(pid)
+        if exe_name(procs[pid]["command"]).lstrip("-") in SHELLS:
+            return pid
+        pid = procs[pid]["ppid"]
+    return None
+
+
+# ---------------------------------------------------------------- claude
+
+def claude_config_dirs():
     cands = [os.path.join(HOME, ".claude")] + sorted(glob.glob(os.path.join(HOME, ".claude-profiles", "*")))
     for extra in (os.environ.get("CLAUDE_CONFIG_DIR"), os.environ.get("CLAUDE_REAP_CONFIG_DIRS")):
         if extra:
@@ -183,7 +317,7 @@ def config_dirs():
 
 def read_registry():
     regs = {}
-    for d in config_dirs():
+    for d in claude_config_dirs():
         for path in glob.glob(os.path.join(d, "sessions", "*.json")):
             try:
                 with open(path) as f:
@@ -197,14 +331,6 @@ def read_registry():
     return regs
 
 
-def is_infra(cmd):
-    return any(m in cmd for m in INFRA_MARKERS)
-
-
-def exe_name(cmd):
-    return os.path.basename(cmd.split()[0]) if cmd.split() else ""
-
-
 def identity_ok(reg, proc):
     if proc is None or "claude" not in proc["command"].lower():
         return False
@@ -213,24 +339,6 @@ def identity_ok(reg, proc):
     started = reg.get("startedAt")
     epoch = lstart_epoch(proc["lstart"])
     return bool(started and epoch and abs(epoch - started / 1000.0) < 120)
-
-
-def self_pids(procs):
-    """The pid chain above this process (so a session never reaps itself)."""
-    chain, pid = set(), os.getpid()
-    while pid and pid in procs and pid not in chain:
-        chain.add(pid)
-        pid = procs[pid]["ppid"]
-    return chain
-
-
-def tty_atime(tty):
-    if not tty or tty.startswith("?"):
-        return None
-    try:
-        return os.stat("/dev/" + tty).st_atime
-    except OSError:
-        return None
 
 
 def job_info(config_dir, job_id):
@@ -243,76 +351,409 @@ def job_info(config_dir, job_id):
     return js.get("state"), int(fl.get("tasks") or 0) + int(fl.get("queued") or 0)
 
 
-def gather(state, now):
+def base_session(agent, pid, proc, key):
+    return {
+        "agent": agent, "pid": pid, "proc": proc, "key": key, "alive": proc is not None,
+        "identity_ok": proc is not None, "is_self": False, "nested": [], "rss_kb": 0,
+        "extra_pids": [], "child_cpu": {}, "child_active": None, "own_cpu": False,
+        "job_state": None, "job_inflight": None, "job_id": None, "session_id": None,
+        "config_dir": None, "stamps": [], "use_tty_mtime": False, "name": "", "kind": "interactive",
+        "status": "idle", "cwd": None, "reg": None,
+    }
+
+
+def claude_sessions(procs):
+    out = []
+    for pid, reg in read_registry().items():
+        proc = procs.get(pid)
+        s = base_session("claude", pid, proc, "%s:%s" % (pid, reg.get("startedAt")))
+        s.update({
+            "reg": reg, "name": reg.get("name") or reg.get("sessionId", "")[:8],
+            "kind": reg.get("kind"), "status": reg.get("status"), "cwd": reg.get("cwd"),
+            "session_id": reg.get("sessionId"), "job_id": reg.get("jobId"),
+            "config_dir": reg["_config_dir"], "identity_ok": identity_ok(reg, proc),
+        })
+        if s["identity_ok"]:
+            s["stamps"] = [
+                (reg.get("statusUpdatedAt") or 0) / 1000.0,
+                (reg.get("updatedAt") or 0) / 1000.0,
+                (reg.get("startedAt") or 0) / 1000.0,
+            ]
+            if s["kind"] == "bg" and s["job_id"]:
+                s["job_state"], s["job_inflight"] = job_info(s["config_dir"], s["job_id"])
+        out.append(s)
+    return out
+
+
+# ---------------------------------------------------------------- codex
+
+def codex_homes():
+    cands = [os.path.join(HOME, ".codex")]
+    for extra in (os.environ.get("CODEX_HOME"), os.environ.get("CLAUDE_REAP_CODEX_HOMES")):
+        if extra:
+            cands.extend(extra.split(os.pathsep))
+    seen, homes = set(), []
+    for d in cands:
+        rp = os.path.realpath(os.path.expanduser(d))
+        if rp not in seen and os.path.isdir(os.path.join(rp, "sessions")):
+            seen.add(rp)
+            homes.append(rp)
+    return homes
+
+
+def parse_codex_args(command):
+    """-> {"tui": bool, "sub": str|None, "cd": str|None} for a native codex process, else None."""
+    toks = command.split()
+    if not toks or os.path.basename(toks[0]) != "codex":
+        return None
+    i, cd = 1, None
+    while i < len(toks):
+        t = toks[i]
+        if t == "--":
+            i += 1
+            break
+        if not t.startswith("-") or t == "-":
+            break
+        name, _, val = t.partition("=")
+        if name in ("-C", "--cd"):
+            cd = val or (toks[i + 1] if i + 1 < len(toks) else None)
+        i += 2 if (not val and name in CODEX_VALUE_FLAGS) else 1
+    sub = toks[i] if i < len(toks) else None
+    tui = sub is None or sub in CODEX_TUI_SUBCOMMANDS or sub not in CODEX_SUBCOMMANDS
+    return {"tui": tui, "sub": sub, "cd": cd}
+
+
+def rollout_created(fname):
+    """rollout-2026-11-19T19-44-31-<uuid>.jsonl[.zst] -> (thread id, creation epoch, local time)."""
+    m = re.match(r"rollout-(\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d)-(.+?)\.jsonl", fname)
+    if not m:
+        return None, None
+    try:
+        created = time.mktime(time.strptime(m.group(1), "%Y-%m-%dT%H-%M-%S"))
+    except ValueError:
+        created = None
+    return m.group(2), created
+
+
+def codex_db_threads(home, since):
+    """thread id -> {cwd, title, originator} from codex's state database (best effort)."""
+    out = {}
+    for db in sorted(glob.glob(os.path.join(home, "state_*.sqlite"))):
+        try:
+            con = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=2)
+            try:
+                rows = con.execute(
+                    "select id, cwd, coalesce(nullif(name, ''), nullif(title, ''), ''), originator "
+                    "from threads where updated_at >= ?", (int(since),)).fetchall()
+            except sqlite3.Error:
+                rows = [(r[0], r[1], "", None) for r in con.execute(
+                    "select id, cwd from threads where updated_at >= ?", (int(since),)).fetchall()]
+            finally:
+                con.close()
+        except sqlite3.Error:
+            continue
+        for tid, cwd, title, originator in rows:
+            out[tid] = {"cwd": cwd, "title": title, "originator": originator}
+    return out
+
+
+def is_tui_originator(originator):
+    """Rollouts written by the TUI (unknown counts as TUI); not exec, Desktop or other clients."""
+    return not originator or originator in CODEX_TUI_ORIGINATORS
+
+
+def read_rollout_meta(path):
+    """{cwd, originator} from the session_meta line of a rollout (.jsonl, or .jsonl.zst via zstd)."""
+    try:
+        if path.endswith(".zst"):
+            p = subprocess.Popen(["zstd", "-dcq", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            line = p.stdout.readline()
+            p.kill()
+            p.wait()
+        else:
+            with open(path, "rb") as f:
+                line = f.readline()
+        p = json.loads(line).get("payload") or {}
+        return {"cwd": p.get("cwd"), "originator": p.get("originator")}
+    except (OSError, ValueError, AttributeError):
+        return {}
+
+
+def codex_rollouts(since):
+    """Rollout files written since `since`: [{id, path, mtime, created, cwd, title}]."""
+    out = []
+    for home in codex_homes():
+        meta = codex_db_threads(home, since - 86400)
+        for dirpath, _, files in os.walk(os.path.join(home, "sessions")):
+            for fn in files:
+                if not fn.startswith("rollout-"):
+                    continue
+                path = os.path.join(dirpath, fn)
+                mt = mtime(path)
+                if mt < since:
+                    continue
+                tid, created = rollout_created(fn)
+                info = meta.get(tid) or read_rollout_meta(path)
+                cwd = info.get("cwd")
+                if not cwd or not is_tui_originator(info.get("originator")):
+                    continue
+                out.append({"id": tid, "path": path, "mtime": mt, "created": created or mt,
+                            "cwd": realpath(cwd), "title": info.get("title") or "", "home": home})
+    return out
+
+
+def rollout_turn_open(path):
+    """True if the rollout ends inside a turn (started, not completed/aborted).
+
+    Reads the tail of the file. None when it can't tell (compressed, or the tail
+    holds no turn events while the file is bigger than the tail).
+    """
+    if path.endswith(".zst"):
+        return False  # codex only compresses rollouts it is no longer writing
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            start = max(0, size - ROLLOUT_TAIL_BYTES)
+            f.seek(start)
+            data = f.read()
+    except OSError:
+        return None
+    lines = data.split(b"\n")
+    if start > 0:
+        lines = lines[1:]  # first line is partial
+    return turns_open(lines, whole_file=(start == 0))
+
+
+def turns_open(lines, whole_file=True):
+    open_turns, seen = set(), False
+    for line in lines:
+        if b'"task_' not in line and b'"turn_aborted"' not in line:
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if d.get("type") != "event_msg":
+            continue
+        p = d.get("payload") or {}
+        t = p.get("type")
+        tid = p.get("turn_id") or (p.get("turn_attribution") or {}).get("turn_id") or "?"
+        if t == "task_started":
+            open_turns.add(tid)
+            seen = True
+        elif t in ("task_complete", "turn_aborted"):
+            open_turns.discard(tid)
+            open_turns.discard("?")
+            seen = True
+    if not seen and not whole_file:
+        return None
+    return bool(open_turns)
+
+
+def attribute_rollouts(sessions, rollouts, window=1800):
+    """Map each rollout to the codex session(s) that could be writing it.
+
+    Candidates share the session's working directory and the rollout was written
+    after the process started. A rollout is a session's own (strong) when it was
+    created within `window` of that session starting and no other candidate started
+    in between; codex makes a session's first thread then. Anything else counts as
+    activity for every candidate: an ambiguous match can only keep a session alive,
+    never get it reaped. -> {session key: [(rollout, strong)]}
+    """
+    out = {s["key"]: [] for s in sessions}
+    for r in rollouts:
+        cands = [s for s in sessions if s["cwd"] == r["cwd"] and r["mtime"] >= s["start"] - 5]
+        before = [s for s in cands if s["start"] - 5 <= r["created"]]
+        latest = max(before, key=lambda s: s["start"]) if before else None
+        if latest and r["created"] <= latest["start"] + window:
+            out[latest["key"]].append((r, True))
+            continue
+        for s in cands:
+            out[s["key"]].append((r, False))
+    return out
+
+
+def codex_sessions(procs, files):
+    found = []
+    for pid, proc in procs.items():
+        a = parse_codex_args(proc["command"])
+        if a is None:
+            continue
+        start = lstart_epoch(proc["lstart"]) or 0
+        s = base_session("codex", pid, proc, "codex:%s:%d" % (pid, start))
+        cwd = proc_cwd(files, pid)
+        if cwd and a["cd"]:
+            cwd = os.path.join(cwd, os.path.expanduser(a["cd"]))
+        s.update({"cwd": realpath(cwd), "start": start, "lstart": proc["lstart"], "stamps": [start],
+                  "name": "codex:%s" % os.path.basename(cwd or "?")})
+        parent = procs.get(proc["ppid"])
+        if parent and exe_name(parent["command"]) == "node" and "codex" in parent["command"]:
+            s["extra_pids"] = [parent["pid"]]  # npm's node launcher
+        if not a["tui"]:
+            s["kind"] = "codex-%s" % a["sub"]
+        elif not has_tty(proc):
+            s["kind"] = "no-tty"
+        found.append(s)
+    tui = [s for s in found if s["kind"] == "interactive" and s["cwd"]]
+    if not tui:
+        return found
+    rollouts = codex_rollouts(min(s["start"] for s in tui) - 5)
+    owned = attribute_rollouts(tui, rollouts)
+    for s in tui:
+        mine = owned[s["key"]]
+        s["rollouts"] = [r["path"] for r, _ in mine]
+        s["stamps"] = [s["start"]] + [r["mtime"] for r, _ in mine]
+        # Mid-turn (working, or waiting on an approval) only counts for the session's
+        # own thread; a stale open turn in someone else's rollout must not pin it forever.
+        states = [rollout_turn_open(r["path"]) for r, strong in mine if strong]
+        if any(st is True for st in states):
+            s["status"] = "busy"
+        elif any(st is None for st in states):
+            s["status"] = "unknown"
+        own = sorted((r for r, strong in mine if strong), key=lambda r: r["mtime"])
+        if own:
+            s["session_id"] = own[-1]["id"]
+            s["config_dir"] = own[-1]["home"]
+            if own[-1]["title"]:
+                s["name"] = "codex:%s" % own[-1]["title"][:40]
+    return found
+
+
+# ---------------------------------------------------------------- agy
+
+def parse_agy_args(command):
+    """-> {"tui": bool, "sub": str|None, "conversation": str|None} for an agy process, else None."""
+    toks = command.split()
+    if not toks or os.path.basename(toks[0]) != "agy":
+        return None
+    i, conv, printing = 1, None, False
+    while i < len(toks):
+        t = toks[i]
+        if not t.startswith("-") or t == "-":
+            break
+        name, _, val = t.partition("=")
+        if name in AGY_PRINT_FLAGS:
+            printing = True
+        if name == "--conversation":
+            conv = val or (toks[i + 1] if i + 1 < len(toks) else None)
+        i += 2 if (not val and name in AGY_VALUE_FLAGS) else 1
+    sub = toks[i] if i < len(toks) else None
+    sub = sub if sub in AGY_SUBCOMMANDS else None
+    return {"tui": not printing and sub is None, "sub": sub or ("print" if printing else None),
+            "conversation": conv}
+
+
+def agy_conversation(files, pid):
+    """(data dir, conversation id) from the presence lock agy holds open."""
+    for _, name in files.get(pid, []):
+        m = re.search(r"^(.*)/presence/(%s)\.lock$" % UUID_RE.pattern, name)
+        if m:
+            return m.group(1), m.group(2)
+    for _, name in files.get(pid, []):
+        m = re.search(r"^(.*)/brain/(%s)(/|$)" % UUID_RE.pattern, name)
+        if m:
+            return m.group(1), m.group(2)
+    return None, None
+
+
+def agy_sessions(procs, files):
+    out = []
+    for pid, proc in procs.items():
+        a = parse_agy_args(proc["command"])
+        if a is None:
+            continue
+        start = lstart_epoch(proc["lstart"]) or 0
+        s = base_session("agy", pid, proc, "agy:%s:%d" % (pid, start))
+        cwd = proc_cwd(files, pid)
+        data, conv = agy_conversation(files, pid)
+        conv = conv or a["conversation"]
+        s.update({"cwd": cwd, "start": start, "lstart": proc["lstart"], "session_id": conv,
+                  "config_dir": data, "name": "agy:%s" % os.path.basename(cwd or "?"),
+                  "use_tty_mtime": True, "own_cpu": True})
+        if not a["tui"]:
+            s["kind"] = "agy-%s" % a["sub"]
+        elif not has_tty(proc):
+            s["kind"] = "no-tty"
+        s["stamps"] = [start]
+        if data and conv:
+            base = os.path.join(data, "conversations", conv + ".db")
+            s["stamps"] += [mtime(base), mtime(base + "-wal"), mtime(base + "-journal")]
+        out.append(s)
+    return out
+
+
+# ---------------------------------------------------------------- gather
+
+def gather(state, now, agents=None):
+    agents = agents or AGENTS
     procs = proc_table()
     kids = {}
     for p in procs.values():
         kids.setdefault(p["ppid"], []).append(p["pid"])
-    regs = read_registry()
-    mine = self_pids(procs)
     sessions = []
-    for pid, reg in regs.items():
-        proc = procs.get(pid)
-        s = {
-            "pid": pid, "reg": reg, "proc": proc,
-            "key": "%s:%s" % (pid, reg.get("startedAt")),
-            "name": reg.get("name") or reg.get("sessionId", "")[:8],
-            "kind": reg.get("kind"), "status": reg.get("status"),
-            "cwd": reg.get("cwd"), "session_id": reg.get("sessionId"),
-            "job_id": reg.get("jobId"), "config_dir": reg["_config_dir"],
-            "alive": proc is not None, "identity_ok": identity_ok(reg, proc),
-            "is_self": pid in mine, "nested": [], "rss_kb": 0,
-            "child_cpu": {}, "child_active": None, "job_state": None, "job_inflight": None,
-        }
-        if s["identity_ok"]:
-            # Full subtree: find other registered sessions living underneath.
-            stack = list(kids.get(pid, []))
-            work = []
-            s["rss_kb"] = proc["rss_kb"]
-            seen = set()
-            while stack:
-                c = stack.pop()
-                if c in seen or c not in procs:
-                    continue
-                seen.add(c)
-                if c in regs:
-                    s["nested"].append(c)
-                cp = procs[c]
-                if c in regs or is_infra(cp["command"]):
-                    continue  # count neither its CPU nor its memory here
-                stack.extend(kids.get(c, []))
-                if exe_name(cp["command"]) in IGNORED_CHILDREN:
-                    continue
-                work.append(cp)
-                s["rss_kb"] += cp["rss_kb"]
-            s["child_cpu"] = {str(cp["pid"]): cp["cpu"] for cp in work}
-            names = {str(cp["pid"]): exe_name(cp["command"]) for cp in work}
-            prev = state["cpu"].get(s["key"])
-            if prev:
-                elapsed = max(1.0, now - prev["at"])
-                limit = CPU_ACTIVE_PER_10M * elapsed / 600.0
-                deltas = [
-                    (cpu - prev["procs"].get(cpid, 0.0), cpid)
-                    for cpid, cpu in s["child_cpu"].items()
-                ]
-                total = sum(max(0.0, d) for d, _ in deltas)
-                if total >= max(limit, 1.0):
-                    top = max(deltas)
-                    s["child_active"] = "%s (+%.1fs cpu)" % (names.get(top[1], "?"), total)
-            if s["kind"] == "bg" and s["job_id"]:
-                s["job_state"], s["job_inflight"] = job_info(s["config_dir"], s["job_id"])
-            stamps = [
-                (reg.get("statusUpdatedAt") or 0) / 1000.0,
-                (reg.get("updatedAt") or 0) / 1000.0,
-                (reg.get("startedAt") or 0) / 1000.0,
-                tty_atime(proc["tty"]) or 0,
-                state["active"].get(s["key"], 0),
+    if "claude" in agents:
+        sessions += claude_sessions(procs)
+    want = [pid for pid, p in procs.items()
+            if ("codex" in agents and parse_codex_args(p["command"]))
+            or ("agy" in agents and parse_agy_args(p["command"]))]
+    files = lsof_files(want)
+    if "codex" in agents:
+        sessions += codex_sessions(procs, files)
+    if "agy" in agents:
+        sessions += agy_sessions(procs, files)
+
+    session_pids = {s["pid"] for s in sessions if s["identity_ok"]}
+    mine = self_pids(procs)
+    for s in sessions:
+        if not s["identity_ok"]:
+            continue
+        proc = s["proc"]
+        pid = s["pid"]
+        s["is_self"] = pid in mine
+        # Full subtree: find other agent sessions living underneath.
+        stack = list(kids.get(pid, []))
+        work = [proc] if s["own_cpu"] else []
+        s["rss_kb"] = proc["rss_kb"] + sum(procs[p]["rss_kb"] for p in s["extra_pids"] if p in procs)
+        seen = set()
+        while stack:
+            c = stack.pop()
+            if c in seen or c not in procs:
+                continue
+            seen.add(c)
+            if c in session_pids:
+                s["nested"].append(c)
+            cp = procs[c]
+            if c in session_pids or is_infra(cp["command"]):
+                continue  # count neither its CPU nor its memory here
+            stack.extend(kids.get(c, []))
+            if exe_name(cp["command"]) in IGNORED_CHILDREN:
+                continue
+            work.append(cp)
+            s["rss_kb"] += cp["rss_kb"]
+        s["child_cpu"] = {str(cp["pid"]): cp["cpu"] for cp in work}
+        names = {str(cp["pid"]): exe_name(cp["command"]) for cp in work}
+        prev = state["cpu"].get(s["key"])
+        if prev:
+            elapsed = max(1.0, now - prev["at"])
+            limit = CPU_ACTIVE_PER_10M * elapsed / 600.0
+            deltas = [
+                (cpu - prev["procs"].get(cpid, 0.0), cpid)
+                for cpid, cpu in s["child_cpu"].items()
             ]
-            if s["child_active"]:
-                stamps.append(now)
-            s["last_active"] = max(stamps)
-            s["idle_secs"] = now - s["last_active"]
-        sessions.append(s)
+            total = sum(max(0.0, d) for d, _ in deltas)
+            if total >= max(limit, 1.0):
+                top = max(deltas)
+                s["child_active"] = "%s (+%.1fs cpu)" % (names.get(top[1], "?"), total)
+        atime, tmtime = tty_times(proc["tty"])
+        s["tty_atime"] = atime
+        stamps = list(s["stamps"]) + [atime or 0, state["active"].get(s["key"], 0)]
+        if s["use_tty_mtime"]:
+            stamps.append(tmtime or 0)
+        if s["child_active"]:
+            stamps.append(now)
+        s["last_active"] = max(stamps)
+        s["idle_secs"] = now - s["last_active"]
     return sessions
 
 
@@ -333,7 +774,7 @@ def evaluate(s, now, idle_limit, kept, first_eligible):
     if kept:
         return "keep", "on keep-list"
     if s["child_active"]:
-        return "keep", "child busy: %s" % s["child_active"]
+        return "keep", "busy: %s" % s["child_active"]
     if s["idle_secs"] < idle_limit:
         return "keep", "active %s ago" % fmt_dur(s["idle_secs"])
     if s["kind"] == "bg":
@@ -369,51 +810,85 @@ def notify(msg):
 
 
 def resume_hint(s):
+    cd = "cd %s && " % short_path(s["cwd"]) if s.get("cwd") else ""
+    if s["agent"] == "codex":
+        codex = "codex"
+        if s.get("config_dir") and realpath(s["config_dir"]) != realpath(os.path.join(HOME, ".codex")):
+            codex = "CODEX_HOME=%s codex" % short_path(s["config_dir"])
+        if s.get("session_id"):
+            return "%s%s resume %s" % (cd, codex, s["session_id"])
+        return "%s%s resume  (pick it from the list)" % (cd, codex)
+    if s["agent"] == "agy":
+        if s.get("session_id"):
+            return "%sagy --conversation %s" % (cd, s["session_id"])
+        return "%sagy  (no conversation had started)" % cd
     claude = "claude"
     if os.path.realpath(s["config_dir"]) != os.path.realpath(os.path.join(HOME, ".claude")):
         claude = "CLAUDE_CONFIG_DIR=%s claude" % short_path(s["config_dir"])
     if s["kind"] == "bg" and s["job_id"]:
         return "%s attach %s" % (claude, s["job_id"])
-    return "cd %s && %s --resume %s" % (short_path(s["cwd"]), claude, s["session_id"])
+    return "%s%s --resume %s" % (cd, claude, s["session_id"])
 
 
-def still_reapable(s):
-    """Re-read the registry and process right before acting."""
-    try:
-        with open(s["reg"]["_file"]) as f:
-            reg = json.load(f)
-    except (OSError, ValueError):
-        return False, "registry entry vanished"
-    if reg.get("status") != "idle":
-        return False, "status changed to %s" % reg.get("status")
-    if reg.get("statusUpdatedAt") != s["reg"].get("statusUpdatedAt"):
-        return False, "status updated since evaluation"
-    procs = proc_table()
-    if not identity_ok(reg, procs.get(s["pid"])):
+def still_reapable(s, state):
+    """Re-gather right before acting; any new activity or change of identity aborts."""
+    if s["agent"] == "claude":
+        try:
+            with open(s["reg"]["_file"]) as f:
+                reg = json.load(f)
+        except (OSError, ValueError):
+            return False, "registry entry vanished"
+        if reg.get("status") != "idle":
+            return False, "status changed to %s" % reg.get("status")
+        if reg.get("statusUpdatedAt") != s["reg"].get("statusUpdatedAt"):
+            return False, "status updated since evaluation"
+    fresh = [x for x in gather(state, time.time(), [s["agent"]]) if x["key"] == s["key"]]
+    if not fresh or not fresh[0]["identity_ok"]:
         return False, "process identity changed"
-    if s["tty_atime"] is not None:
-        at = tty_atime(procs[s["pid"]]["tty"])
-        if at and at > s["tty_atime"]:
-            return False, "terminal input just now"
+    f = fresh[0]
+    if f["status"] != "idle":
+        return False, "status changed to %s" % f["status"]
+    if f["last_active"] > s["last_active"] + 1:
+        return False, "activity since evaluation"
     live_nested = [p for p in s["nested"] if pid_alive(p)]
     if live_nested:
         return False, "hosted sessions still running: %s" % live_nested
-    return True, ""
+    return True, f
 
 
-def wait_exit(pid, secs):
+def wait_exit(pids, secs):
     deadline = time.time() + secs
     while time.time() < deadline:
-        if not pid_alive(pid):
+        if not any(pid_alive(p) for p in pids):
             return True
         time.sleep(0.5)
-    return not pid_alive(pid)
+    return not any(pid_alive(p) for p in pids)
 
 
-def reap(s):
-    ok, why = still_reapable(s)
+def tell_terminal(proc, shell_pid, restore, message):
+    """Reset terminal modes a killed TUI left on, print a line, have the shell redraw its prompt."""
+    try:
+        fd = os.open("/dev/" + proc["tty"], os.O_WRONLY | os.O_NOCTTY | os.O_NONBLOCK)
+    except OSError:
+        return
+    try:
+        out = (TTY_RESTORE if restore else b"") + ("\r\n\x1b[2m[claude-reap] %s\x1b[0m\r\n" % message).encode()
+        os.write(fd, out)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+    if shell_pid:
+        try:
+            os.kill(shell_pid, signal.SIGWINCH)
+        except OSError:
+            pass
+
+
+def reap(s, state):
+    ok, fresh = still_reapable(s, state)
     if not ok:
-        log("skip %s (pid %s): %s" % (s["name"], s["pid"], why))
+        log("skip %s (pid %s): %s" % (s["name"], s["pid"], fresh))
         return False
     if s["kind"] == "bg":
         env = dict(os.environ, CLAUDE_CONFIG_DIR=s["config_dir"])
@@ -422,22 +897,35 @@ def reap(s):
         if r.returncode != 0:
             log("FAILED claude stop %s: %s" % (s["job_id"], (r.stderr or r.stdout).strip()[:300]))
             return False
-    else:
-        try:
-            os.kill(s["pid"], signal.SIGTERM)
-        except ProcessLookupError:
+        if wait_exit([s["pid"]], TERM_WAIT_SECS):
             return True
-    if wait_exit(s["pid"], TERM_WAIT_SECS):
+        log("pid %s (%s) did not exit within %ss; leaving it alone" % (s["pid"], s["name"], TERM_WAIT_SECS))
+        return False
+
+    procs = proc_table()
+    proc = procs.get(s["pid"]) or s["proc"]
+    foreground = "+" in proc.get("stat", "")
+    shell = shell_ancestor(procs, s["pid"])
+    try:
+        os.kill(s["pid"], signal.SIGTERM)
+        if "T" in proc.get("stat", ""):
+            os.kill(s["pid"], signal.SIGCONT)  # a suspended job only acts on SIGTERM once resumed
+    except ProcessLookupError:
         return True
-    log("pid %s (%s) did not exit within %ss; leaving it alone" % (s["pid"], s["name"], TERM_WAIT_SECS))
-    return False
+    if not wait_exit([s["pid"]] + s["extra_pids"], TERM_WAIT_SECS):
+        log("pid %s (%s) did not exit within %ss; leaving it alone" % (s["pid"], s["name"], TERM_WAIT_SECS))
+        return False
+    if s["agent"] in ("codex", "agy") and foreground and has_tty(proc):
+        tell_terminal(proc, shell, s["agent"] == "codex", "closed this %s session after %s idle. Resume: %s" % (
+            s["agent"], fmt_dur(s["idle_secs"]), resume_hint(s)))
+    return True
 
 
 # ---------------------------------------------------------------- commands
 
 def describe(s):
-    return "%s pid=%s %s cwd=%s idle=%s mem=%s" % (
-        s["name"], s["pid"], s["kind"], short_path(s["cwd"]),
+    return "%s pid=%s %s/%s cwd=%s idle=%s mem=%s" % (
+        s["name"], s["pid"], s["agent"], s["kind"], short_path(s["cwd"]),
         fmt_dur(s.get("idle_secs", 0)), fmt_mb(s["rss_kb"]),
     )
 
@@ -445,8 +933,6 @@ def describe(s):
 def run_eval(state, idle_limit, only):
     now = time.time()
     sessions = gather(state, now)
-    for s in sessions:
-        s["tty_atime"] = tty_atime(s["proc"]["tty"]) if s["identity_ok"] else None
     if only:
         sessions = [s for s in sessions if s["pid"] in only]
     decide_all(sessions, state, now, idle_limit)
@@ -456,13 +942,14 @@ def run_eval(state, idle_limit, only):
 def cmd_status(args):
     state = load_state()
     _, sessions = run_eval(state, args.idle_hours * 3600, args.only)
-    print("mode: %s   idle threshold: %sh   state: %s" % (get_mode(), args.idle_hours, short_path(STATE_DIR)))
-    rows = [("PID", "NAME", "KIND", "STATUS", "IDLE", "MEM", "CWD", "VERDICT")]
-    for s in sorted(sessions, key=lambda x: -x.get("idle_secs", 0)):
+    print("mode: %s   idle threshold: %sh   agents: %s   state: %s" % (
+        get_mode(), args.idle_hours, ",".join(AGENTS), short_path(STATE_DIR)))
+    rows = [("PID", "AGENT", "NAME", "KIND", "STATUS", "IDLE", "MEM", "CWD", "VERDICT")]
+    for s in sorted(sessions, key=lambda x: (x["agent"], -x.get("idle_secs", 0))):
         if s["verdict"] == "stale":
             continue
         rows.append((
-            str(s["pid"]), (s["name"] or "")[:28], s["kind"] or "?", s["status"] or "?",
+            str(s["pid"]), s["agent"], (s["name"] or "")[:30], s["kind"] or "?", s["status"] or "?",
             fmt_dur(s["idle_secs"]), fmt_mb(s["rss_kb"]), short_path(s["cwd"])[:34],
             ("WOULD REAP" if s["verdict"] == "reap" else s["verdict"]) + ": " + s["reason"],
         ))
@@ -510,17 +997,17 @@ def cmd_check(args):
     for s in targets:
         if not live:
             if s["key"] not in state["dry_logged"]:
-                log("[dry-run] would reap %s" % describe(s))
+                log("[dry-run] would reap %s | resume: %s" % (describe(s), resume_hint(s)))
                 state["dry_logged"][s["key"]] = now
             continue
-        if reap(s):
+        if reap(s, state):
             freed += s["rss_kb"]
             done.append(s["name"])
             state["eligible"].pop(s["key"], None)
             log("reaped %s | resume: %s" % (describe(s), resume_hint(s)))
     save_state(state)
     if done:
-        notify("Closed %d idle Claude session%s (%s freed): %s" % (
+        notify("Closed %d idle agent session%s (%s freed): %s" % (
             len(done), "" if len(done) == 1 else "s", fmt_mb(freed), ", ".join(done)))
 
 
@@ -541,7 +1028,7 @@ def cmd_keep(args, add):
             state["keep"][s["key"]] = s["name"]
         else:
             state["keep"].pop(s["key"], None)
-        print("%s %s (pid %s)" % ("keeping" if add else "unkept", s["name"], s["pid"]))
+        print("%s %s (%s pid %s)" % ("keeping" if add else "unkept", s["name"], s["agent"], s["pid"]))
     save_state(state)
 
 
@@ -554,7 +1041,7 @@ def cmd_mode(args):
 
 
 def main(argv=None):
-    p = argparse.ArgumentParser(prog="claude-reap", description="Retire idle Claude Code sessions.")
+    p = argparse.ArgumentParser(prog="claude-reap", description="Retire idle claude, codex and agy sessions.")
     sub = p.add_subparsers(dest="cmd")
 
     def common(sp):
